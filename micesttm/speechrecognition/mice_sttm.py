@@ -462,17 +462,19 @@ def writekey(text):
 def Check_trigger(trigger_words, speechtext):
     try:
         errsaytword = trigger_words.lower()
-        trigger_words = eval("[" + trigger_words.lower() + "]")
-        trigger_patterns = ''.join(f'(?=.*\\b({word})\\b)' for word in trigger_words)
+        trigger_list = ast.literal_eval("[" + errsaytword + "]")
+
+        trigger_patterns = ''.join(f'(?=.*\\b({word})\\b)' for word in trigger_list)
         triggertext = r'^(?=.*\b)(?=.*\b){}'.format(trigger_patterns)
-        trigger_words = str(trigger_words).translate(str.maketrans("", "", "[]'().*,"))
-        trigger_words = trigger_words.replace("|", " ")
+
+        clean_words = str(trigger_list).translate(str.maketrans("", "", "[]'().*,"))
+        clean_words = clean_words.replace("|", " ")
 
         if re.search(triggertext, speechtext.lower()):
             max_pos = max(
                 (
                     speechtext.lower().find(word)
-                    for word in trigger_words.split()
+                    for word in clean_words.split()
                     if speechtext.lower().find(word) >= 0
                 ),
                 default=0
@@ -481,21 +483,10 @@ def Check_trigger(trigger_words, speechtext):
             return speechtext[last_trigger_pos + len(speechtext[last_trigger_pos:].split()[0]):].strip()
         else:
             return "none"
-    except:
-        print('')
-        print('*****************************')
-        print('Error: in ' + macro_file)
-        print('input error in:')
-        print(errsaytword)
-        os.system(unmuteSpeaker)
-        os.system(tts_player + ' ' + signal + ' &')
-        print(tts_player + ' ' + signal + ' &')
-        time.sleep(0.2)
-        os.system(tts_player + ' ' + signal + ' &')
-        os.system("echo Error in the macro list! " + macro_file + "! in Line" + errsaytword + " >error.txt")
-        print('*****************************')
-        print('')
-    return "none"
+
+    except (ValueError, SyntaxError) as e:
+        print(f"Formatierungsfehler in {macro_file} bei: {errsaytword}")
+        return "none"
 
 # ------------------------------------------------------------
 # PLACEHOLDER REPLACEMENT
