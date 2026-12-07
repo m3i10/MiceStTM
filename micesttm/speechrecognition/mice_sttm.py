@@ -1,219 +1,483 @@
+
 #!/usr/bin/env python3
+# Version Dec'26 - Revised
+#
+# Original program: micesttm by m3i10
+# Original author: m3i10
+#
+# Modifications retain reference to the original program.
+#
+# Original punctuation reference:
+# https://github.com/oliverguhr/deepmultilingualpunctuation
+#
+# Original license conditions retained.
 
-# Version Nov'26
-# written by m3i10
-
-# this program and the associated my_watchdogs may be distributed and modified.
-# however, when making modifications, always refer to the original and mention it by name.
-# see https://github.com/oliverguhr/deepmultilingualpunctuation for automatic period and comma placement
-
-#License Agreement
-
-#This program and the associated my_watchdogs may be distributed and modified. For any kind of modification, the following conditions must be observed:
-
-#    Attribution: For any modification of the original, reference must be made to the original program and the name of the original author must be mentioned.
-
-#    Distribution: The program and its my_watchdogs may be published and distributed in unmodified or modified form, provided the above conditions are met.
-
-#    Disclaimer: The author of the original assumes no liability for any damages or problems arising from the use of this software or its modifications.
-
-#    No Additional Restrictions: No additional restrictions may be imposed that contradict the terms of this agreement.
-
-#These terms apply to all versions of the program and its my_watchdogs.
-
-# Save standard voice outputs to hard drive and do not regenerate
-# Do not save voice output to hard drive, all numbers and spoken sentences are always regenerated
-# or stored in RAM and will be regenerated on the next boot
-
-# ---------------------------------------------------------------------------
+import ast
 import sys
-
-import argparse
 import os
-import queue
-import sounddevice as sd
-import time
 import re
 import json
+import time
+import queue
+import shlex
+import argparse
+import configparser
+import subprocess
+import threading
+import sounddevice as sd
 import vosk
-from vosk import Model, SpkModel, KaldiRecognizer
-import numpy as np
 from math import sqrt
 
 sys.path.append('/opt/micesttm/share')
 import say
+import my_watchdog
 
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
 
-# ----------------------------------------------------------------------
-import configparser
 home_directory = os.path.expanduser("~")
-config_file_path = home_directory + '/.config/micesttm/micesttm.ini'
+config_file_path = os.path.join(home_directory, '.config/micesttm/micesttm.ini')
 config = configparser.ConfigParser()
-config.read(config_file_path)
 
-# signals
-muteSpeaker = config['micesttm']['muteSpeaker']
-unmuteSpeaker = config['micesttm']['unmuteSpeaker']
-signal = config['micesttm']['signal']
-tts_player = config['micesttm']['tts_player'] # for ping
-wakewordini = config['micesttm']['wakeword']
+if not config.read(config_file_path):
+    print("Configuration file not found:", config_file_path)
+    sys.exit(1)
 
-# files
-macro_path = config['micesttm']['macro_path']
-main_macro_file = config['micesttm']['main_macro_file']
-number_replace_file = config['micesttm']['number_replace_file']
-speech_replace_file = config['micesttm']['speech_replace_file']
-upper_word_list_file = config['micesttm']['upper_word_list_file']
-speech_mode_path = config['micesttm']['speech_model_path']
+if 'micesttm' not in config:
+    print("Missing section [micesttm]")
+    sys.exit(1)
 
-# join paths
-macro_path = macro_path.replace('$HOME', home_directory)
-main_macro_file = macro_path + '/' +  main_macro_file
-number_replace_file = macro_path + '/' +  number_replace_file
-speech_replace_file = macro_path + '/' +  speech_replace_file
-upper_word_list_file = macro_path + '/' +  upper_word_list_file
+cfg = config['micesttm']
 
-macro_file = main_macro_file
+def get_config(name):
+    value = cfg.get(name, fallback=None)
+    if value is None or not value.strip():
+        raise ValueError(f"Configuration entry missing: {name}")
+    return value.strip()
+
+try:
+    muteSpeaker = get_config('muteSpeaker')
+    unmuteSpeaker = get_config('unmuteSpeaker')
+    signal = get_config('signal')
+    tts_player = get_config('tts_player')
+    wakewordini = get_config('wakeword')
+    macro_path = get_config('macro_path')
+    main_macro_file = get_config('main_macro_file')
+    number_replace_file = get_config('number_replace_file')
+    speech_replace_file = get_config('speech_replace_file')
+    upper_word_list_file = get_config('upper_word_list_file')
+    speech_mode_path = get_config('speech_model_path')
+except Exception as e:
+    print("Configuration error:", e)
+    sys.exit(1)
+
+macro_path = os.path.expanduser(macro_path.replace('$HOME', home_directory))
+
+def expand_path(path):
+    return os.path.expanduser(path.replace('$HOME', home_directory))
+
+main_macro_file = os.path.join(macro_path, main_macro_file)
+number_replace_file = os.path.join(macro_path, number_replace_file)
+speech_replace_file = os.path.join(macro_path, speech_replace_file)
+upper_word_list_file = os.path.join(macro_path, upper_word_list_file)
+
+# ------------------------------------------------------------
+# WATCHDOG
+# ------------------------------------------------------------
+
+my_watchdog.program_name(os.path.basename(__file__))
+
+# ------------------------------------------------------------
+# GLOBAL STATE
+# ------------------------------------------------------------
+
 dictation_mode = False
 write_mode = False
+ready_to_receive = False
+listening = False
+macro_file = main_macro_file
+wait_window = 0.0
+speech_wait_time = 0.0
+old_message = ''
+q = queue.Queue(maxsize=100)
+queue_overflows = 0
 
-#-----------------------------------------------------------------------------------------------
-# my Library my_watchdog
-import my_watchdog
-my_watchdog.program_name(os.path.basename(__file__))
-#-----------------------------------------------------------------------------------------------
+# ------------------------------------------------------------
+# CONFIGURATION RELOADER
+# ------------------------------------------------------------
 
-uppererr = False
-try:
-# determine the modification date of the upper/lower case database
-# if it is modified during runtime, it will be
-# reloaded(need for german)
+class ConfigReloader:
+    def __init__(self):
+        self.files = {}
+        self.data = {}
+        self.lock = threading.RLock()
 
-    current_modified_time = os.path.getmtime(upper_word_list_file)
+    def load(self, name, filename, loader):
+        try:
+            stat = os.stat(filename)
+            modified = (stat.st_mtime_ns, stat.st_size)
+            with self.lock:
+                if self.files.get(name) != modified:
+                    new_data = loader(filename)
+                    # Replace only after successful loading
+                    self.data[name] = new_data
+                    self.files[name] = modified
+                    print(f"[CONFIG] {name} reloaded")
+                return self.data.get(name)
+        except Exception as e:
+            print(f"[CONFIG] Error loading {name}: {e}")
+            # Keep previous valid configuration
+            return self.data.get(name)
 
+config_reloader = ConfigReloader()
 
-    with open(upper_word_list_file, 'r', encoding='utf-8') as input_file:
-        words = {line.strip().lower() for line in input_file if line.strip()}
+# ------------------------------------------------------------
+# FILE LOADERS
+# ------------------------------------------------------------
 
-except:
-    print(f"Error: File '{upper_word_list_file}' not Found!(for German only)")
-    uppererr = True
+def load_replacement_file(filename):
+    replacements = []
+    with open(filename, 'r', encoding='utf-8') as file:
+        for line in file:
+            line = line.lower()[:-1]
+            if '#' not in line:
+                parts = line.split('(->)')
+                if len(parts) > 1:
+                    replacements.append((parts[0], parts[1]))
+    return replacements
 
+def load_uppercase_file(filename):
+    with open(filename, 'r', encoding='utf-8') as file:
+        return {
+            line.strip().lower()
+            for line in file
+            if line.strip()
+        }
+
+# ------------------------------------------------------------
+# MACRO FILE LOADER
+# ------------------------------------------------------------
+
+def load_macro_file(filename):
+    macros = {}
+    current_trigger = None
+    current_commands = {
+        'terminal_command': '',
+        'intern_command': '',
+        'tts': ''
+    }
+
+    def save_macro():
+        if current_trigger is not None:
+            macros[current_trigger] = [
+                current_commands['terminal_command'],
+                current_commands['intern_command'],
+                current_commands['tts']
+            ]
+
+    with open(filename, 'r', encoding='utf-8') as file:
+        for line_number, line in enumerate(file, 1):
+            line = line.strip()
+            # Empty lines
+            if not line:
+                continue
+            # Full-line comments
+            if line.startswith('#'):
+                continue
+            # Ignore unknown metadata and comments
+            if line.startswith('category:'):
+                continue
+            if line.startswith('comment:'):
+                continue
+            # New trigger starts a new macro
+            if line.startswith('trigger:'):
+                save_macro()
+                trigger_content = line.split(':', 1)[1].strip()
+                if not trigger_content:
+                    raise ValueError(f"Empty trigger at line {line_number}")
+                current_trigger = ', '.join(
+                    repr(part)
+                    for part in trigger_content.split()
+                )
+                current_commands = {
+                    'terminal_command': '',
+                    'intern_command': '',
+                    'tts': ''
+                }
+                continue
+            # Ignore command fields before first trigger
+            if current_trigger is None:
+                continue
+            # Read recognized fields
+            if ':' not in line:
+                continue
+            key, value = line.split(':', 1)
+            key = key.strip().lower()
+            value = value.strip()
+            if key in current_commands:
+                current_commands[key] = value
+            # Everything else is ignored
+
+    # Save last macro
+    save_macro()
+    if not macros:
+        raise ValueError(f"No macros found in {filename}")
+    print(f"[CONFIG] Loaded {len(macros)} macros")
+    return macros
+
+# ------------------------------------------------------------
+# ACTIVE CONFIGURATION
+# ------------------------------------------------------------
+
+macros = {}
+number_replacements = []
+speech_replacements = []
+words = set()
+
+def reload_configurations():
+    global macros
+    global number_replacements
+    global speech_replacements
+    global words
+
+    new_macros = config_reloader.load('macros', macro_file, load_macro_file)
+    new_numbers = config_reloader.load('numbers', number_replace_file, load_replacement_file)
+    new_speech = config_reloader.load('speech', speech_replace_file, load_replacement_file)
+    new_words = config_reloader.load('uppercase', upper_word_list_file, load_uppercase_file)
+
+    if new_macros is not None:
+        macros = new_macros
+    if new_numbers is not None:
+        number_replacements = new_numbers
+    if new_speech is not None:
+        speech_replacements = new_speech
+    if new_words is not None:
+        words = new_words
+
+# ------------------------------------------------------------
+# TEXT PROCESSING
+# ------------------------------------------------------------
 
 def replace_with_uppercase(match):
-    try:
-        word = match.group(0)
-        if word.lower() in words:
-            return word.capitalize()
-        return word
-    except:
-        pass
+    word = match.group(0)
+    if word.lower() in words:
+        return word.capitalize()
+    return word
 
-# capitalize after every punctuation mark dictation mode only
+# ------------------------------------------------------------
+# PUNCTUATION
+# ------------------------------------------------------------
+
 def punctuation(text):
     try:
         sentences = re.split(r'([.!?])', text)
-        capitalized_sentences = []
-        for i in range(len(sentences)):
+        result = []
+        for i, sentence in enumerate(sentences):
             if i % 2 == 0:
-                sentence = sentences[i].strip()
+                sentence = sentence.strip()
                 if sentence:
-
-                    capitalized_sentence = sentence[0].upper() + sentence[1:] if sentence else ''
-                    capitalized_sentences.append(capitalized_sentence)
-                else:
-                    capitalized_sentences.append(sentence)
+                    sentence = sentence[0].upper() + sentence[1:]
+                result.append(sentence)
             else:
-                capitalized_sentences.append(sentences[i] + " ")
-        return ''.join(capitalized_sentences).strip()
+                result.append(sentence + " ")
+        return ''.join(result).strip()
     except Exception as e:
-        print(f" An error occurred: {e}")
+        print("Punctuation error:", e)
         return text
 
-# -------------------------------------------------------------------------------
+# ------------------------------------------------------------
+# NUMBER REPLACEMENT
+# ------------------------------------------------------------
 
-# - write text with key simulation-----------------------------------------------
-def writekey(text):
-    #keyboard = Controller()
-    text = text.replace("\\n", "\n")
-    os.system("xdotool type --delay 10 '" + text  + "'")
-    #for char in text:
-#       keyboard.type(char)
-#       time.sleep(0.02)
-# -------------------------------------------------------------------------------
+def number_replace(speechtext):
+    for old, new in number_replacements:
+        speechtext = speechtext.lower().replace(old, new)
+        speechtext = ' '.join(speechtext.split())
+    speechtext = speechtext.replace(' .', '.')
+    return speechtext.replace('. ', '.')
 
-q = queue.Queue()
-def parse_macros():
-    macros_dict = {}
-    errsaytword = ''
+# ------------------------------------------------------------
+# SPEECH REPLACEMENT
+# ------------------------------------------------------------
+
+def speech_replace(speechtext):
     try:
-        with open(macro_file, 'r', encoding='utf-8') as file:
-            lines = file.readlines()
-
-        current_trigger = None
-        current_commands = []
-
-        for line in lines:
-            line = line.strip()
-
-            if not line:
+        for old, new in speech_replacements:
+            if not old:
                 continue
+            speechtext = re.sub(
+                r'(?<!\S)' + re.escape(old) + r'(?!\S)',
+                lambda m: new,
+                speechtext,
+                flags=re.IGNORECASE
+            )
+        speechtext = speechtext.replace('{space}', ' ')
+        speechtext = speechtext.replace('{->}', '(->)')
+        speechtext = speechtext.replace('{delspace} ', '')
+        speechtext = speechtext.replace(' {delspace}', '')
+        speechtext = speechtext.replace('{delspace}', '')
+        return speechtext
+    except Exception as e:
+        print("Speech replacement error:", e)
+        return speechtext
 
-            if line.startswith('trigger:'):
-                if current_trigger is not None:
-                    macros_dict[current_trigger] = current_commands # zur Liste hinzufügen
+# ------------------------------------------------------------
+# MATHEMATICAL CALCULATOR
+# ------------------------------------------------------------
 
-                trigger_content = line.split(':', 1)[1].strip()
+import ast
+import math
 
-                trigger_parts = tuple(trigger_content.split())
-                current_trigger = ', '.join([f'"{part}"' for part in trigger_parts])
-                current_commands = [] # Lieste wieder löschen
+def safe_calculate(expression):
+    allowed_operators = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.Div: lambda a, b: a / b,
+        ast.Pow: lambda a, b: a ** b,
+        ast.Mod: lambda a, b: a % b
+    }
 
-            elif line.startswith('terminal_command:'):
-                command_content = line.split(':', 1)[1].strip()
-                current_commands.append(command_content)
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)):
+                if not math.isfinite(node.value):
+                    raise ValueError("Invalid number")
+                return node.value
+            raise ValueError("Invalid constant")
+        if isinstance(node, ast.UnaryOp):
+            value = evaluate(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return value
+            if isinstance(node.op, ast.USub):
+                return -value
+            raise ValueError("Invalid unary operator")
+        if isinstance(node, ast.BinOp):
+            operator = type(node.op)
+            if operator not in allowed_operators:
+                raise ValueError("Invalid operator")
+            left = evaluate(node.left)
+            right = evaluate(node.right)
+            if operator == ast.Pow:
+                if abs(right) > 20:
+                    raise ValueError("Exponent too large")
+                if abs(left) > 1e10:
+                    raise ValueError("Base too large")
+            result = allowed_operators[operator](left, right)
+            if not math.isfinite(result):
+                raise ValueError("Invalid result")
+            if abs(result) > 1e100:
+                raise ValueError("Result too large")
+            return result
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == 'sqrt'
+                and len(node.args) == 1
+                and not node.keywords
+            ):
+                return math.sqrt(evaluate(node.args[0]))
+            raise ValueError("Invalid function")
+        raise ValueError("Invalid expression")
 
-            elif line.startswith('intern_command:'):
-                command_content = line.split(':', 1)[1].strip()
-                current_commands.append(command_content)
+    tree = ast.parse(expression, mode='eval')
+    return evaluate(tree)
 
-            elif line.startswith('tts:'):
-                command_content = line.split(':', 1)[1].strip()
-                current_commands.append(command_content)
+def calculate_string(input_string):
+    for i in range(1, 10):
+        input_string = re.sub(
+            r'(\d+)\s*\.\s*(\d+)\s*(\d+)?',
+            lambda m: (
+                f"{m.group(1)}.{m.group(2)}{m.group(3) if m.group(3) else ''}"
+            ),
+            input_string,
+        )
 
-        if current_trigger is not None:
-            macros_dict[current_trigger] = current_commands
-    except:
-        print('')
-        print('*****************************')
-        print('Error: in ' + macro_file)
-        print('input error in:')
-        print(errsaytword)
-        os.system(unmuteSpeaker)
-        os.system(tts_player + ' ' + signal + ' &')
-        time.sleep(0.2)
-        os.system(tts_player + ' ' + signal + ' &')
-        os.system("echo Error in the macro list! " + macro_file + "! in Line" + errsaytword + " >error.txt")
-        print('*****************************')
-        print('')
-    return macros_dict
+    # Remove spaces between digits
+    input_string = re.sub(r'(\d+)\s+', r'\1 ', input_string)
+    input_string = re.sub(r'\s+(\d+)', r' \1', input_string)
+    input_string = re.sub(r'\s*([\+\-\*/])\s*', r' \1 ', input_string)
+
+    if input_string.find('*') > 0:
+        input_string = '(' + input_string + ')'
+    if input_string.find('+') > 0:
+        input_string = '(' + input_string + ')'
+    if input_string.find('/') > 0:
+        input_string = '(' + input_string + ')'
+    if input_string.find('-') > 0:
+        input_string = '(' + input_string + ')'
+
+    input_string = input_string.replace('+', ')+(')
+    input_string = input_string.replace('*', ')*(')
+    input_string = input_string.replace('-', ')-(')
+    input_string = input_string.replace('/', ')/(')
+    input_string = input_string.replace('1000', ')*1000')
+    if input_string.find('1000') > 0:
+        input_string = '(' + input_string
+    input_string = re.sub(r'\s+', ' ', input_string).strip()
+    input_string = input_string.replace(' 100', '*100 ')
+    input_string = input_string.replace('1000*100', '1000+100')
+    input_string = input_string.replace(' ', '+')
+    input_string = input_string.replace('()', '')
+    input_string = input_string.replace('+.+', '.')
+    input_string = input_string.strip('+*')
+    input_string = input_string.replace('++', '+')
+    input_string = re.sub(r'\+\)', ')', input_string)
+    input_string = input_string.replace('(*', '(')
+    input_string = input_string.replace('+*+', '*')
+    input_string = input_string.replace('()', '(1)')
+    input_string = re.sub(r'√[\+\*]+', '√', input_string)
+    input_string = re.sub(r'√(.+)', r'sqrt(\1)', input_string)
+
+    print('input string: ' + input_string)
+    value = round(safe_calculate(input_string), 7)
+    return value
+
+# ------------------------------------------------------------
+# KEYBOARD OUTPUT
+# ------------------------------------------------------------
+
+def writekey(text):
+    print("WRITEKEY INPUT:", repr(text))
+    subprocess.run(
+        [
+            "xdotool",
+            "type",
+            "--clearmodifiers",
+            "--delay",
+            "50",
+            "--",
+            text
+        ],
+        check=False
+    )
+
+# ------------------------------------------------------------
+# TRIGGER PROCESSING
+# ------------------------------------------------------------
 
 def Check_trigger(trigger_words, speechtext):
     try:
         errsaytword = trigger_words.lower()
-        trigger_words=eval("[" + trigger_words.lower() + "]")
-
+        trigger_words = eval("[" + trigger_words.lower() + "]")
         trigger_patterns = ''.join(f'(?=.*\\b({word})\\b)' for word in trigger_words)
         triggertext = r'^(?=.*\b)(?=.*\b){}'.format(trigger_patterns)
-
         trigger_words = str(trigger_words).translate(str.maketrans("", "", "[]'().*,"))
         trigger_words = trigger_words.replace("|", " ")
 
         if re.search(triggertext, speechtext.lower()):
-            max_pos = max((speechtext.lower().find(word) for word in trigger_words.split() if speechtext.lower().find(word) >= 0), default=0)
-
+            max_pos = max(
+                (
+                    speechtext.lower().find(word)
+                    for word in trigger_words.split()
+                    if speechtext.lower().find(word) >= 0
+                ),
+                default=0
+            )
             last_trigger_pos = max_pos
-
             return speechtext[last_trigger_pos + len(speechtext[last_trigger_pos:].split()[0]):].strip()
         else:
             return "none"
@@ -233,460 +497,611 @@ def Check_trigger(trigger_words, speechtext):
         print('')
     return "none"
 
-def number_replace(speechtext):
-    with open(number_replace_file, 'r', encoding='utf-8') as datei:
-        for zeile in datei:
-            zeile = zeile.lower()[:-1]
-            if zeile.find('#') == -1:
-                um = zeile.split('(->)')
-                if len(um)>1:
-                    speechtext = speechtext.lower().replace(um[0], um[1])
-                    speechtext = ' '.join(speechtext.split())
-    datei.close()
-    speechtext = speechtext.replace(' .', '.')
-    return speechtext.replace('. ', '.')
+# ------------------------------------------------------------
+# PLACEHOLDER REPLACEMENT
+# ------------------------------------------------------------
 
-def speech_replace(speechtext):
+def replace_placeholders(text, spoken_text, spoken_number, spoken_numeral):
+    text = text.replace('{last_spoken_text}', spoken_text)
+    text = text.replace('{last_spoken_number}', spoken_number)
+    text = text.replace('{last_spoken_numeral}', spoken_numeral)
+    return text
+
+# ------------------------------------------------------------
+# SHELL COMMAND EXECUTION
+# ------------------------------------------------------------
+
+def execute_command(command):
+    if not command:
+        return
     try:
-        with open(speech_replace_file, 'r', encoding='utf-8') as datei:
-            for zeile in datei:
-                zeile = zeile.strip()
-                um = zeile.split('(->)')
-                if um[0].find('#') != 0 and um[0] != '':
-                    if len(um) > 1:
-                        speechtext = " " + speechtext + " "
-                        if "{delspace}" in speechtext:
-                            speechtext = speechtext.replace(" " + um[0] + " ", um[1])
-                        else:
-                            speechtext = speechtext.replace(" " + um[0] + " ", " " + um[1] + " ")
-                        speechtext = ' '.join(speechtext.split())
-
-                speechtext = speechtext.replace('{space}', ' ')
-                speechtext = speechtext.replace('{->}', '(->)')
-
-                speechtext = speechtext.replace('{delspace} ', '')
-                speechtext = speechtext.replace(' {delspace}', '')
-                speechtext = speechtext.replace('{delspace}', '')
-                speechtext = speechtext.replace("{nopuncture}", "")
-
-        print("speech replace:")
-        print(speechtext)
-        return speechtext
+        subprocess.Popen(
+            command,
+            shell=True,
+            start_new_session=True
+        )
     except Exception as e:
-        print(f"An error occurred: {e}")
+        print("Command execution error:", e)
 
-
-def calculate_string(input_string):
-    # 1. NEU: Wurzeln ganz am Anfang umwandeln
-    # Macht aus "√ 26" oder "√26.5" -> "sqrt(26)" bzw. "sqrt(26.5)"
-
-    for i in range(1,10):
-        input_string = re.sub(r'(\d+)\s*\.\s*(\d+)\s*(\d+)?', lambda m: f"{m.group(1)}.{m.group(2)}{m.group(3) if m.group(3) else ''}", input_string)
-
-    # Remove spaces between digits
-    input_string = re.sub(r'(\d+)\s+', r'\1 ', input_string)
-    input_string = re.sub(r'\s+(\d+)', r' \1', input_string)
-
-    input_string = re.sub(r'\s*([\+\-\*/])\s*', r' \1 ', input_string)
-
-
-
-
-    if input_string.find('*')>0:
-        input_string = '(' + input_string + ')'
-    if input_string.find('+')>0:
-        input_string = '(' + input_string + ')'
-
-    if input_string.find('/')>0:
-        input_string = '(' + input_string + ')'
-    if input_string.find('-')>0:
-        input_string = '(' + input_string + ')'
-
-    input_string = input_string.replace('+', ')+(')
-    input_string = input_string.replace('*', ')*(')
-
-    input_string = input_string.replace('-', ')-(')
-    input_string = input_string.replace('/', ')/(')
-
-    input_string = input_string.replace('1000', ')*1000')
-    if input_string.find('1000')>0:
-        input_string = '(' + input_string
-    input_string = re.sub(r'\s+', ' ', input_string).strip()
-    input_string = input_string.replace(' 100', '*100 ')
-    input_string = input_string.replace('1000*100', '1000+100')
-    input_string = input_string.replace(' ', '+')
-    input_string = input_string.replace('()', '')
-    input_string = input_string.replace('+.+', '.')
-    input_string = input_string.strip('+*')
-    input_string = input_string.replace('++', '+')
-    input_string = re.sub(r'\+\)', ')', input_string)
-    input_string = input_string.replace('(*', '(')
-    input_string = input_string.replace('+*+', '*')
-    input_string = input_string.replace('()', '(1)')
-
-    input_string = re.sub(r'√[\+\*]+', '√', input_string)
-    input_string = re.sub(r'√(.+)', r'sqrt(\1)', input_string)
-
-    print ("input string: " + input_string)
-
-
-    value = round(eval(input_string),7)
-    return value
-
+# ------------------------------------------------------------
+# MACRO PROCESSING
+# ------------------------------------------------------------
 
 def load_macro(speechtext):
-    global dictation_mode, write_mode
+    global dictation_mode
+    global write_mode
     global macro_file
-    global macro_path
-    triggertext=""
+    global macros
 
-    sh = parse_macros()
+    # Reload active macro file and replacement files
+    reload_configurations()
+    sh = macros
+
+    # IMPORTANT:
+    # Macros are processed in file order.
+    # Only the FIRST matching trigger is executed.
 
     for triggertext in list(sh):
         last_spoken_number = "1"
-        last_spoken_text = ""
+        last_spoken_numeral = "1"
+
         try:
             last_spoken_text = Check_trigger(triggertext, speechtext)
+            if last_spoken_text == "none":
+                continue
+
+            # Restore punctuation spacing
             for zeichen in ".,;:?(":
                 last_spoken_text = last_spoken_text.replace(' ' + zeichen, zeichen)
 
-        except:
-            print('Error: in ' + macro_file)
-            print('input error in:')
-            print(triggertext)
-            return 0
-
-        if last_spoken_text!="none":
             terminal_command = sh[triggertext][0]
             intern_command = sh[triggertext][1]
             tts = sh[triggertext][2]
 
+            # ------------------------------------------------
+            # INTERNAL COMMAND CHECK
+            # ------------------------------------------------
+
             intern_command_list = 'repeat calc spell puncture'
             find_cmd = 0
-            for cmd_list in intern_command_list.split():
-                if intern_command.find(cmd_list) > -1 or intern_command == "" :
-                    find_cmd = find_cmd + 1
 
+            for cmd_list in intern_command_list.split():
+                if cmd_list in intern_command or intern_command == "":
+                    find_cmd += 1
+
+            # Switch to another macro file
             if find_cmd == 0:
-                macro_file = macro_path + '/' +  intern_command
+                new_macro_file = os.path.join(macro_path, intern_command)
+                macro_file = new_macro_file
                 dictation_mode = True
 
+                # Load new macro file immediately
+                reload_configurations()
+
+            # Main macro file disables dictation
             if macro_file == main_macro_file:
                 dictation_mode = False
-            change_numbers=False
 
-            if intern_command.find("write") >= 0:
+            # ------------------------------------------------
+            # WRITE MODE
+            # ------------------------------------------------
+
+            change_numbers = False
+
+            if "write" in intern_command:
                 write_mode = True
 
-            if intern_command.find("spell") >= 0:
+            if "spell" in intern_command:
                 last_spoken_text = last_spoken_text.replace(' ', '')
 
             print(last_spoken_text)
-            print("dictation_mode: " + str(dictation_mode))
-            print("write_mode: " + str(write_mode)  )
-            #----------------------------------------------------------------
+            print("dictation_mode:", dictation_mode)
+            print("write_mode:", write_mode)
 
-            placeholders = ['{last_spoken_number}', '{last_spoken_numeral}', '{last_spoken_text}', 'repeat']
-            if any(placeholder in tts or placeholder in terminal_command or intern_command for placeholder in placeholders):
-                change_numbers=True
-                speechtext = number_replace(speechtext)
-                print("numberreplcae")
+            # ------------------------------------------------
+            # NUMBER AND TEXT PROCESSING
+            # ------------------------------------------------
+
+            change_numbers = False
+            needs_number = any(
+                placeholder in text
+                for text in (tts, terminal_command, intern_command)
+                for placeholder in (
+                    '{last_spoken_number}',
+                    '{last_spoken_numeral}',
+                    'repeat'
+                )
+            )
+
+            if needs_number:
+                change_numbers = True
+                speechtext_number = number_replace(speechtext)
 
                 try:
-                    last_spoken_number = re.sub(r'[a-zA-ZäüöÄÜÖß]', '', speechtext).strip('+').strip('*')
-                    last_spoken_numeral = re.sub(r'[a-zA-ZüöäÜÖÄß ]', '', speechtext).strip('+').strip('*')
+                    last_spoken_number = re.sub(
+                        r'[a-zA-ZäüöÄÜÖß]',
+                        '',
+                        speechtext_number
+                    ).strip('+').strip('*')
 
-                    last_spoken_number = str(calculate_string(last_spoken_number))
-                    last_spoken_number = number_replace(last_spoken_number)
-                    #if intern_command.find('calc') >=0: #need for german
-                    #   last_spoken_number = last_spoken_number.replace(".", ",")
-                except:
-                    pass
-            try:
+                    last_spoken_numeral = re.sub(
+                        r'[a-zA-ZüöäöÖÄÜß ]',
+                        '',
+                        speechtext_number
+                    ).strip('+').strip('*')
+
+                    if last_spoken_number:
+                        last_spoken_number = str(calculate_string(last_spoken_number))
+
+                except Exception as e:
+                    print("Number calculation error:", e)
+
+            # Text replacement is always performed
+            # Keep original spaces during dictation
+            if "write" in intern_command:
+                pass
+            else:
                 last_spoken_text = speech_replace(last_spoken_text)
-                if intern_command.find("puncture") >= 0:
 
-                    if last_spoken_text.find("{nopuncture}") == -1 and len(last_spoken_text) > 3:
-                        last_spoken_text = punctuation(last_spoken_text)
+            if "puncture" in intern_command and "write" not in intern_command:
+                if (
+                    "{nopuncture}" not in last_spoken_text
+                    and len(last_spoken_text) > 3
+                ):
+                    last_spoken_text = punctuation(last_spoken_text)
+
+                    # Keep original spaces during dictation
+                    if "write" in intern_command:
+                        pass
+                    else:
                         last_spoken_text = speech_replace(last_spoken_text)
 
-                tts = tts.replace('{last_spoken_text}', last_spoken_text)
-                terminal_command = terminal_command.replace('{last_spoken_text}', last_spoken_text)
+            # ------------------------------------------------
+            # PLACEHOLDERS
+            # ------------------------------------------------
 
-                tts = tts.replace('{last_spoken_number}', last_spoken_number)
-                terminal_command = terminal_command.replace('{last_spoken_number}', last_spoken_number)
+            tts = replace_placeholders(
+                tts,
+                last_spoken_text,
+                last_spoken_number,
+                last_spoken_numeral
+            )
 
-                tts = tts.replace('{last_spoken_numeral}', last_spoken_numeral)
-                terminal_command = terminal_command.replace('{last_spoken_numeral}', last_spoken_numeral)
-            except:
-                pass
+            terminal_command = replace_placeholders(
+                terminal_command,
+                last_spoken_text,
+                last_spoken_number,
+                last_spoken_numeral
+            )
+
+            # ------------------------------------------------
+            # EXECUTION
+            # ------------------------------------------------
 
             print("Command is found")
             print("Output:")
             print(terminal_command)
             print(intern_command)
-            os.system(unmuteSpeaker)
+
+            execute_command(unmuteSpeaker)
 
             try:
                 repeats = int(last_spoken_number)
-            except:
+                repeats = max(0, min(repeats, 100))
+            except Exception:
                 repeats = 1
+
             if intern_command == 'repeat':
                 for i in range(repeats):
                     time.sleep(0.03)
                     print(terminal_command)
-                    if terminal_command != '':
-                        os.system(terminal_command + " &")
-
+                    if terminal_command:
+                        execute_command(terminal_command)
             else:
-                print('tts:')
+                print("tts:")
                 print(tts)
-                print('tts end')
+                print("tts end")
                 print(terminal_command)
-                if terminal_command != '':
-                    os.system(terminal_command + " &")
 
-                os.system(unmuteSpeaker)
-                if tts != '':
-                    if change_numbers == True:
-                        say.raw(tts)
-                    else:
-                        say.cache(tts)
+                if terminal_command:
+                    execute_command(terminal_command)
+
+                execute_command(unmuteSpeaker)
+
+                if tts:
+                    try:
+                        if change_numbers:
+                            say.raw(tts)
+                        else:
+                            say.cache(tts)
+                    except Exception as e:
+                        print("TTS error:", e)
 
             print()
             print("Var:")
             print(last_spoken_text)
             print(last_spoken_number)
             print(str(dictation_mode) + ' ' + macro_file)
-            if dictation_mode == True:
+
+            if dictation_mode:
                 time.sleep(2)
+
+            # IMPORTANT:
+            # Stop immediately after the first matching trigger.
             return True
 
-    if write_mode == True:
-        if speechtext.find("{nopuncture}") == -1 and len(speechtext) > 3:
-                speechtext = speech_replace(speechtext)
-                speechtext = punctuation(speechtext)
-        speechtext = speechtext.replace("{nopuncture}", "")
+        except Exception as e:
+            print()
+            print("*****************************")
+            print("Macro execution error")
+            print("File:", macro_file)
+            print("Trigger:", triggertext)
+            print("Error:", e)
+            print("*****************************")
+
+            # Do not execute another macro after an execution error.
+            return False
+
+    # --------------------------------------------------------
+    # WRITE MODE
+    # --------------------------------------------------------
+
+    if write_mode:
+        if (
+            "{nopuncture}" not in speechtext
+            and len(speechtext) > 3
+        ):
+            speechtext = speech_replace(speechtext)
+            speechtext = punctuation(speechtext)
+
+        speechtext = speechtext.replace('{nopuncture}', '')
         writekey(speech_replace(speechtext))
         return True
 
+    return False
 
-def int_or_str(text):
-    """Helper function for argument parsing."""
-    try:
-        return int(text)
-    except ValueError:
-        return text
-
-
-def callback(indata, frames, time, status):
-    """This is called (from a separate thread) for each audio block."""
-    q.put(bytes(indata))
-
+# ------------------------------------------------------------
+# SPEECH CONVERSION
+# ------------------------------------------------------------
 
 def speech_conversion(message):
-    global ready_to_recive
+    global ready_to_receive
     global wait_window
     global speech_wait_time
     global listening
 
     speech_text = message
-#   if uppererr==False:
-#       speech_text = re.sub(r'\b(\w+)\b', replace_with_uppercase, speech_text)
 
-
-    if load_macro(speech_text)==True:
-        ready_to_recive=False
+    if load_macro(speech_text):
+        ready_to_receive = False
         wait_window = time.time()
         speech_wait_time = time.time()
         listening = False
 
-parser = argparse.ArgumentParser(add_help=False)
+# ------------------------------------------------------------
+# AUDIO CALLBACK
+# ------------------------------------------------------------
+
+def callback(indata, frames, time_info, status):
+    global queue_overflows
+
+    if status:
+        print("Audio status:", status)
+
+    try:
+        q.put_nowait(bytes(indata))
+    except queue.Full:
+        queue_overflows += 1
+
+        # Drop oldest audio block
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+
+        try:
+            q.put_nowait(bytes(indata))
+        except queue.Full:
+            pass
+
+        if queue_overflows % 100 == 0:
+            print("WARNING: Audio queue overflow:", queue_overflows)
+
+# ------------------------------------------------------------
+# AUDIO QUEUE
+# ------------------------------------------------------------
+
+def clear_audio_queue():
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+# ------------------------------------------------------------
+# ARGUMENT PARSER
+# ------------------------------------------------------------
+
+def int_or_str(text):
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+parser = argparse.ArgumentParser(
+    description="micesttm speech recognition"
+)
+
 parser.add_argument(
-    '-l', '--list-devices', action='store_true',
-    help='show list of audio devices and exit')
-args, remaining = parser.parse_known_args()
+    '-l',
+    '--list-devices',
+    action='store_true',
+    help='Show audio devices'
+)
+
+parser.add_argument(
+    '-f',
+    '--filename',
+    type=str,
+    metavar='FILENAME',
+    help='Audio file to store recording to'
+)
+
+parser.add_argument(
+    '-m',
+    '--model',
+    type=str,
+    metavar='MODEL_PATH',
+    help='Path to Vosk model'
+)
+
+parser.add_argument(
+    '-w',
+    '--wakeword',
+    type=str,
+    metavar='WAKEWORD',
+    help='Wakeword'
+)
+
+parser.add_argument(
+    '-d',
+    '--device',
+    type=int_or_str,
+    help='Input device'
+)
+
+parser.add_argument(
+    '-r',
+    '--samplerate',
+    type=int,
+    help='Sampling rate'
+)
+
+args = parser.parse_args()
+
 if args.list_devices:
     print(sd.query_devices())
-    parser.exit(0)
-parser = argparse.ArgumentParser(
-    description=__doc__,
-    formatter_class=argparse.RawDescriptionHelpFormatter,
-    parents=[parser])
-parser.add_argument(
-    '-f', '--filename', type=str, metavar='FILENAME',
-    help='audio file to store recording to')
-parser.add_argument(
-    '-m', '--model', type=str, metavar='MODEL_PATH',
-    help='Path to the model')
-parser.add_argument(
-    '-w', '--wakeword', type=str, metavar='WAKEWORD',
-    help='Wakeword for command')
-parser.add_argument(
-    '-d', '--device', type=int_or_str,
-    help='input device (numeric ID or substring)')
-parser.add_argument(
-    '-r', '--samplerate', type=int, help='sampling rate')
-args = parser.parse_args(remaining)
+    sys.exit(0)
 
-# pipeout = os.open("pipename", O_WRONLY)
-if args.wakeword==None:
+if args.wakeword is None:
     args.wakeword = wakewordini
 
-print(args.wakeword)
+print("Wakeword:", args.wakeword)
+
+# ------------------------------------------------------------
+# MODEL INITIALIZATION
+# ------------------------------------------------------------
+
+if args.model is None:
+    args.model = speech_mode_path
+
+if not os.path.exists(args.model):
+    print("Please download a Vosk model from:")
+    print("https://alphacephei.com/vosk/models")
+    sys.exit(1)
+
+if args.samplerate is None:
+    device_info = sd.query_devices(args.device, 'input')
+    args.samplerate = int(device_info['default_samplerate'])
+
+print("Loading Vosk model...")
 
 try:
-    if args.model is None:
-        args.model = speech_mode_path
-    if not os.path.exists(args.model):
-        print ("Please download a model for your language from https://alphacephei.com/vosk/models")
-        print ("and unpack as 'model' in the current folder.")
-        parser.exit(0)
-    if args.samplerate is None:
-        device_info = sd.query_devices(args.device, 'input')
-        args.samplerate = int(device_info['default_samplerate'])
+    model = vosk.Model(args.model)
+except Exception as e:
+    print("Vosk model error:", e)
+    sys.exit(1)
 
-    model = Model(args.model)
-    #spk_model = SpkModel("/opt/micesttm/model-spk")
+# ------------------------------------------------------------
+# INITIAL CONFIGURATION LOAD
+# ------------------------------------------------------------
 
-    if args.filename:
-        dump_fn = open(args.filename, "wb")
-    else:
-        dump_fn = None
+reload_configurations()
 
-    with sd.RawInputStream(samplerate=args.samplerate, blocksize = 8000, device=args.device, dtype='int16',
-                            channels=1, callback=callback):
+if not macros:
+    print("ERROR: No valid macros loaded!")
+    sys.exit(1)
 
-            # Variablen intitialisieren
-            ready_to_recive = False
-            old_message = ''
-            speech_text = ''
-            message=''
-            wait_window = 0.0
-            speech_wait_time = 0.0
-            macro_file_bak = ''
+# ------------------------------------------------------------
+# RECORDING FILE
+# ------------------------------------------------------------
 
-            rec = vosk.KaldiRecognizer(model, args.samplerate)#, grammar_json)
-            #rec.SetSpkModel(spk_model)
-#_________________________________________________________________________________________________________________________
+dump_fn = None
 
-            while True:
-                data = q.get()
+if args.filename:
+    dump_fn = open(args.filename, "wb")
 
-                # if the capitalization database has been updated, it will be reloaded(only German)
+# ------------------------------------------------------------
+# MAIN SPEECH RECOGNITION
+# ------------------------------------------------------------
 
-                #current_modified_time_last = os.path.getmtime(upper_word_list_file)
-                #if current_modified_time_last != current_modified_time:
-                    #with open(upper_word_list_file, 'r', encoding='utf-8') as input_file:
-                        #words = {line.strip().lower() for line in input_file if line.strip()}
-                    #current_modified_time = os.path.getmtime(upper_word_list_file) # änderungsdatum erkennen
+try:
+    rec = vosk.KaldiRecognizer(
+        model,
+        args.samplerate
+    )
 
+    print()
+    print("Speech recognition started")
+    print("Wakeword:", args.wakeword)
+    print("Samplerate:", args.samplerate)
+    print("Macro file:", macro_file)
+    print()
 
-                # If no trigger is detected, you have about 10–15 seconds to repeat yourself 30/2
-                if time.time() - wait_window>10 and ready_to_recive == True:
-                    ready_to_recive = False
+    with sd.RawInputStream(
+        samplerate=args.samplerate,
+        blocksize=8000,
+        device=args.device,
+        dtype='int16',
+        channels=1,
+        callback=callback
+    ):
+        ready_to_receive = False
+        listening = False
+        wait_window = 0.0
+        speech_wait_time = 0.0
+        old_message = ''
+
+        # ----------------------------------------------------
+        # CONTINUOUS LISTENING
+        # ----------------------------------------------------
+
+        while True:
+            data = q.get()
+            current_time = time.time()
+
+            # ------------------------------------------------
+            # RELOAD CONFIGURATION
+            # ------------------------------------------------
+
+            # Check modification times continuously.
+            # Files are only read again when modified.
+
+            reload_configurations()
+
+            # ------------------------------------------------
+            # WAKEUP TIMEOUT
+            # ------------------------------------------------
+
+            if (
+                current_time - wait_window > 10
+                and ready_to_receive
+            ):
+                ready_to_receive = False
+                wait_window = current_time
+                listening = False
+                os.system(unmuteSpeaker)
+
+            # ------------------------------------------------
+            # DICTATION MODE
+            # ------------------------------------------------
+
+            if dictation_mode:
+                ready_to_receive = True
+
+            # ------------------------------------------------
+            # VOSK FINAL RESULT
+            # ------------------------------------------------
+
+            if rec.AcceptWaveform(data):
+                result = json.loads(rec.Result())
+                speech_text = result.get("text", "")
+
+                if (
+                    ready_to_receive
+                    and speech_text
+                ):
+                    print("Recognized:", speech_text)
+                    speech_conversion(speech_text)
+
+            # ------------------------------------------------
+            # PARTIAL RESULT
+            # ------------------------------------------------
+
+            else:
+                message = json.loads(
+                    rec.PartialResult()
+                ).get("partial", "")
+
+                if old_message != message:
+                    if message:
+                        print(message)
+                    speech_wait_time = time.time()
+
+                old_message = message
+
+                # ------------------------------------------------
+                # WAKEWORD DETECTION
+                # ------------------------------------------------
+
+                if args.wakeword.lower() in message.lower():
+                    print("Wakeword detected:", args.wakeword)
+
+                    macro_file = main_macro_file
+                    dictation_mode = False
+                    write_mode = False
+
+                    reload_configurations()
+
+                    os.system(tts_player + ' ' + signal)
+                    time.sleep(0.5)
+                    os.system(muteSpeaker)
+
+                    ready_to_receive = True
+                    listening = True
                     wait_window = time.time()
-                    listening = False
-                    os.system(unmuteSpeaker)
+                    speech_wait_time = time.time()
 
-                #if ready_to_recive==True:
-                #   print(time.time() - wait_window)
-                #   print("i am here say a command")
+                    rec.Reset()
+                    continue
 
+                # ------------------------------------------------
+                # AUTOMATIC END OF SPEECH
+                # ------------------------------------------------
 
-                # Dictationmode
-                if dictation_mode == True:
-                    ready_to_recive = True
-                # -------------
+                if (
+                    time.time() - speech_wait_time > 2
+                    and ready_to_receive
+                    and message
+                ):
+                    print("Recognized partial:", message)
+                    speech_conversion(message)
+                    rec.Reset()
 
-                # RAM Remote; # Enable dictation mode via this file / used for the macro editor
-                #if os.path.exists("/dev/shm/micesttm-dictationmode"):
-                #   macro_file_bak = macro_file
+            # ------------------------------------------------
+            # SAVE AUDIO
+            # ------------------------------------------------
 
-                #   with open("/dev/shm/micesttm-dictationmode", 'r') as file:
-                #       content = file.read()
-                #       if content.find("write") >= 0:
-                #           dictation_mode = True
-                #           write_mode = True
-                #           macro_file = content.replace('$HOME', home_directory)
-                #       else:
-                #           macro_file = content.replace('$HOME', home_directory)
-                #else:
-                #   if len(macro_file_bak) > 0:
-                #       macro_file = macro_file_bak
-                #       dictation_mode = False
-                #       write_mode = False
-                #       macro_file_bak = ""
+            if dump_fn is not None:
+                dump_fn.write(data)
 
-                #------------
+            # ------------------------------------------------
+            # WATCHDOG
+            # ------------------------------------------------
 
-                if rec.AcceptWaveform(data):
-                    speech_text = json.loads(rec.Result())["text"]
-
-
-                    if ready_to_recive == True and speech_text != '':
-                        speech_conversion(speech_text) # Capitalization is also processed
-
-                        for i in range(1, 11): # Reset the microphone input buffer
-                            time.sleep(.1)
-                            data = q.get()
-
-
-                else:
-                    message = json.loads(rec.PartialResult())["partial"] # + " "
-                    #if message == 'nun': # germnal sst filter if no signal
-                #       message = ''
-                #       rec.Reset()
-
-                    if old_message != message:
-                        if len(message) >=1:
-                            print(message)
-
-                        speech_wait_time = time.time() #Create a wait window, as the wait time is often too long
-
-                    old_message = message
-
-                    # Wake Word
-                    if message.lower().find(args.wakeword)>=0:
-                        print("Wake Word " + args.wakeword)
-                        macro_file = main_macro_file
-                        dictation_mode = False
-                        write_mode = False
-                        #os.system(unmuteSpeaker)
-                        os.system(tts_player + ' ' + signal)
-                        time.sleep(0.5)
-                        os.system(muteSpeaker)
-                        ready_to_recive=True
-                        wait_window = time.time()
-                        speech_wait_time = time.time()
-                        rec.Reset()
-
-                    # if re.AcceptWaveform does not trigger, which happens frequently, the following takes effect
-                    # you stop speaking and after about 1.5 sec the command is executed
-
-
-                    if (time.time() - speech_wait_time > 2) and (ready_to_recive == True) and message != '':
-                        speech_conversion(message)
-                        for i in range(1, 11):
-                            time.sleep(.1)
-                            data = q.get()
-
-
-
-                if dump_fn is not None:
-                    dump_fn.write(data)
-
-                if my_watchdog.check_twice_started():   # if the program is started a 2nd time, all instances are terminated
-                    time.sleep(4)
-                    print("Speech recognition is being terminated!")
-                    print('\nDone')
-                    parser.exit(0)
-                    parser.exit(type(e).__name__ + ': ' + str(e))
-                    quit()
-
+            if my_watchdog.check_twice_started():
+                print()
+                print("Speech recognition is being terminated!")
+                time.sleep(1)
+                break
 
 except KeyboardInterrupt:
-    print('\nDone')
-    parser.exit(0)
+    print()
+    print("Speech recognition stopped by user.")
+
 except Exception as e:
-    parser.exit(type(e).__name__ + ': ' + str(e))
+    print()
+    print("*****************************")
+    print(
+        "Speech recognition error:",
+        type(e).__name__,
+        str(e)
+    )
+    print("*****************************")
+
+finally:
+    if dump_fn is not None:
+        dump_fn.close()
+
+    print()
+    print("Speech recognition terminated.")
